@@ -1,6 +1,6 @@
 id=nuwa-headless
 name=Nuwa Android Headless Server Mode
-version=v1.0.0
-versionCode=100
+version=v2.0.0
+versionCode=200
 author=thoitiettxl-cyber
-description=Stops Android UI/Java/media after boot while keeping Wi-Fi 6 (standalone wpa_supplicant), Droidspaces, hardware bypass-charge, thermal daemons, and an auto-recovery network watchdog.
+description=Single-owner Android Headless Server Mode supervisor (FIFO state machine, dynamic routing, standalone Wi-Fi 6, zero-fork watchdog, sensor-notifier pause, and auto-recovery).

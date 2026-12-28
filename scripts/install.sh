@@ -1,8 +1,6 @@
 #!/bin/sh
-# Install nuwa-headless KernelSU Next module and optional Droidspaces CLI wrapper.
-# Supported environments:
-#   1) Inside a Droidspaces Linux container with `android-bridge`
-#   2) Directly on Android as root (`su`)
+# Install nuwa-headless v2 KernelSU Next module, optional Droidspaces CLI wrapper,
+# and optional systemd drop-in to skip wifi-keepalive.service while headless.
 set -e
 
 REPO_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -23,6 +21,12 @@ for s in service.sh daemon.sh ctl.sh; do
 done
 '" </dev/null
     install -m 755 "$REPO_DIR/cli/nuwa-headless" /usr/local/bin/nuwa-headless
+    if [ -f /etc/systemd/system/wifi-keepalive.service ] && [ -f "$REPO_DIR/systemd/wifi-keepalive-override.conf" ]; then
+        mkdir -p /etc/systemd/system/wifi-keepalive.service.d
+        install -m 644 "$REPO_DIR/systemd/wifi-keepalive-override.conf" /etc/systemd/system/wifi-keepalive.service.d/10-nuwa-headless.conf
+        systemctl daemon-reload
+        echo "[install] Installed systemd drop-in for wifi-keepalive.service"
+    fi
     echo "[install] Installed module to $MOD_DST and CLI to /usr/local/bin/nuwa-headless"
     echo "[install] Run 'nuwa-headless on' to switch now, or reboot (auto-activates after BOOT_DELAY_SEC)."
 elif [ "$(id -u)" -eq 0 ] && [ -d /data/adb/modules ]; then
