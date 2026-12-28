@@ -8,8 +8,6 @@ LOG=$MOD/headless.log
 CLOCK=/proc/uptime
 WPA_SOCK=/data/vendor/wifi/wpa/sockets
 WPA_CLI=/vendor/bin/wpa_cli
-RT_TABLES=/data/misc/net/rt_tables
-STOP_SVCS="surfaceflinger audioserver cameraserver media mediaextractor mediametrics media.swcodec wifidisplayhalservice vendor.sensor-notifier"
 
 load_conf() {
     enabled=1
@@ -64,23 +62,18 @@ send_request() {
     return 0
 }
 
-emergency_restore() {
-    load_conf
-    print -r -- "[$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 0)] Emergency restore (daemon not running)" >> "$LOG"
-    typeset wp
-    wp=$(pgrep -f 'nuwa_headless[.]conf' 2>/dev/null | head -n 1)
-    [ -n "$wp" ] && kill "$wp" 2>/dev/null
-    rm -f "$WPA_SOCK/wlan0" "$RUN/wpa.owner" 2>/dev/null
-    sleep 1
-    typeset s
-    for s in $STOP_SVCS zygote; do
-        setprop ctl.start "$s"
-    done
-    print -r -- "$wakelock" > /sys/power/wake_unlock 2>/dev/null
-    mkdir -p "$RUN"
-    print -r -- "PID=0
-STATE=ANDROID
-REASON=emergency_restore" > "$RUN/status"
+# Even with a dead supervisor, run the same restore under the daemon's owner lock.
+request_restore() {
+    if daemon_running; then
+        send_request "$1" || return 1
+    elif [ "$(getprop init.svc.zygote)" != running ] || [ -f "$RUN/wpa.owner" ] ||
+         grep -qx STATE=RESTORE_FAILED "$RUN/status" 2>/dev/null; then
+        send_request start restore || return 1
+    else
+        print 'Already in full Android mode.'
+        return 0
+    fi
+    print 'Android recovery requested; check status for completion.'
 }
 
 show_status() {
@@ -139,8 +132,11 @@ show_status() {
     print -r -- "wpa_owned=$wpa_live wake_lock=[$wl] ds-br0=${br_op:-missing} ip_forward=${fwd:-?}"
 
     typeset rule_ok=no
-    typeset tbl_id=${st_tid:-1026} tbl_name=${st_tname:-wlan0}
-    if ip rule show 2>/dev/null | grep -qE "from ${container_subnet} lookup (${tbl_name}|${tbl_id})([[:space:]]|$)"; then
+    typeset rules
+    if rules=$(ip -4 rule show) && print -r -- "$rules" |
+        awk -v ds="$container_subnet" -v id="$st_tid" '$1=="6100:" {
+            count++; if(NF==5 && $2=="from" && $3==ds && $4=="lookup" && ($5=="wlan0" || $5==id)) ok++
+        } END {exit !(count==1 && ok==1)}'; then
         rule_ok=yes
     fi
     print -r -- "wlan0=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4; exit}') route_rule_ok=$rule_ok"
@@ -161,10 +157,6 @@ cmd=${1:-status}
 case $cmd in
     status)
         show_status
-        exit 0
-        ;;
-    _emergency_restore)
-        emergency_restore
         exit 0
         ;;
     boot-start|on|off|enable|disable|refresh|handoff-upgrade)
@@ -200,15 +192,7 @@ case $cmd in
         print 'Switching to Android Headless mode (Wi-Fi handoff ~5-10s)...'
         ;;
     off)
-        if daemon_running; then
-            send_request off || exit 1
-            print 'Restoring full Android services (Wi-Fi will reconnect in ~15-25s)...'
-        elif [ "$(getprop init.svc.zygote)" = stopped ] || pgrep -f 'nuwa_headless[.]conf' >/dev/null 2>&1; then
-            nohup /system/bin/sh "$MOD/ctl.sh" _emergency_restore </dev/null >/dev/null 2>&1 8>&- 6>&- &
-            print 'Supervisor not running; triggered emergency Android restore (~15-25s)...'
-        else
-            print 'Already in full Android mode.'
-        fi
+        request_restore off || exit 1
         ;;
     enable)
         set_enabled 1 || exit 1
@@ -216,15 +200,7 @@ case $cmd in
         ;;
     disable)
         set_enabled 0 || exit 1
-        if daemon_running; then
-            send_request disable || exit 1
-            print 'Boot auto-headless ENABLED=0; restoring full Android (~15-25s)...'
-        elif [ "$(getprop init.svc.zygote)" = stopped ] || pgrep -f 'nuwa_headless[.]conf' >/dev/null 2>&1; then
-            nohup /system/bin/sh "$MOD/ctl.sh" _emergency_restore </dev/null >/dev/null 2>&1 8>&- 6>&- &
-            print 'Boot auto-headless ENABLED=0; triggered emergency Android restore (~15-25s)...'
-        else
-            print 'Boot auto-headless ENABLED=0 (already in Android mode)'
-        fi
+        request_restore disable || exit 1
         ;;
     refresh)
         if daemon_running; then

@@ -174,9 +174,10 @@ proc_start_time() {
 
 # Verify owned standalone wpa_supplicant using PID + comm + starttime (0 forks, PID-reuse safe).
 wpa_owned_alive() {
-    [ -n "$wpa_pid" ] && [ -n "$wpa_start" ] || return 1
+    case $wpa_pid in ''|0*|1|*[!0-9]*) return 1;; esac
+    case $wpa_start in ''|*[!0-9]*) return 1;; esac
     typeset comm=
-    IFS= read -r comm < "/proc/$wpa_pid/comm" 2>/dev/null
+    IFS= read -r comm 2>/dev/null < "/proc/$wpa_pid/comm" || return 1
     [ "$comm" = wpa_supplicant ] || return 1
     proc_start_time "$wpa_pid" || return 1
     [ "$REPLY" = "$wpa_start" ]
@@ -190,41 +191,69 @@ save_wpa_owner() {
     fi
 }
 
-load_wpa_owner() {
-    wpa_pid= wpa_start=
-    [ -f "$RUN/wpa.owner" ] && read -r wpa_pid wpa_start < "$RUN/wpa.owner" 2>/dev/null
-    wpa_owned_alive || { wpa_pid=; wpa_start=; return 1; }
-    return 0
+# Only this module's exact standalone invocation is eligible for adoption or signals.
+wpa_identity() {
+    wpa_owned_alive || return 1
+    typeset argv
+    argv=$(tr '\000' '\n' < "/proc/$wpa_pid/cmdline") || return 1
+    [ "$argv" = "$WPA_BIN
+-B
+-i
+wlan0
+-D
+nl80211
+-c
+$WPA_CONF" ] && wpa_owned_alive
 }
 
+# Return 1 for absent, 2 for ambiguous or stale ownership. Never reclaim a reused PID.
 find_owned_wpa_pid() {
-    typeset p
-    p=$(pgrep -f 'nuwa_headless[.]conf' 2>/dev/null | head -n 1)
-    [ -n "$p" ] || return 1
-    typeset comm
-    IFS= read -r comm < "/proc/$p/comm" 2>/dev/null || return 1
-    [ "$comm" = wpa_supplicant ] || return 1
-    proc_start_time "$p" || return 1
-    wpa_pid=$p
-    wpa_start=$REPLY
-    save_wpa_owner
-    return 0
+    typeset path found= stamp= old= start=
+    if [ -f "$RUN/wpa.owner" ]; then
+        read -r old start < "$RUN/wpa.owner" || return 2
+        case $old in ''|0*|1|*[!0-9]*) return 2;; esac
+    fi
+    wpa_pid= wpa_start=
+    for path in /proc/[0-9]*/comm; do
+        typeset name=
+        IFS= read -r name 2>/dev/null < "$path" || continue
+        [ "$name" = wpa_supplicant ] || continue
+        wpa_pid=${path%/comm}
+        wpa_pid=${wpa_pid##*/}
+        proc_start_time "$wpa_pid" || return 2
+        wpa_start=$REPLY
+        if [ "$old" = "$wpa_pid" ]; then
+            [ "$start" = "$wpa_start" ] && wpa_identity || return 2
+        else
+            wpa_identity || continue
+        fi
+        [ -z "$found" ] || return 2
+        found=$wpa_pid stamp=$wpa_start
+    done
+    wpa_pid=$found wpa_start=$stamp
+    [ -n "$wpa_pid" ] || return 1
+    wpa_identity && save_wpa_owner || return 2
 }
 
 stop_owned_wpa() {
-    if wpa_owned_alive || load_wpa_owner || find_owned_wpa_pid; then
-        kill "$wpa_pid" 2>/dev/null
+    if find_owned_wpa_pid; then
+        wpa_identity && kill "$wpa_pid" || return 1
         typeset i=0
-        while (( i < 5 )); do
-            wpa_owned_alive || break
+        while wpa_owned_alive && (( i < 5 )); do
             sleep 1
             i=$((i + 1))
         done
-        wpa_owned_alive && kill -9 "$wpa_pid" 2>/dev/null
+        if wpa_owned_alive; then
+            wpa_identity && kill -9 "$wpa_pid" || return 1
+            sleep 1
+            wpa_owned_alive && return 1
+        fi
+        rm -f "$WPA_SOCK/wlan0" || return 1
+    else
+        [ "$?" = 1 ] || return 1
     fi
     wpa_pid= wpa_start=
     save_wpa_owner
-    rm -f "$WPA_SOCK/wlan0" 2>/dev/null
 }
 
 # --- Dynamic routing table & rule matching (P0.1) ---
@@ -232,57 +261,116 @@ stop_owned_wpa() {
 resolve_wlan_table() {
     wlan_tbl_name=wlan0
     wlan_tbl_id=
-    if [ -r "$RT_TABLES" ]; then
-        typeset tid tname _rest
-        while read -r tid tname _rest; do
-            case $tid in ''|'#'*) continue ;; esac
-            if [ "$tname" = wlan0 ]; then
-                wlan_tbl_id=$tid
-                break
-            fi
-        done < "$RT_TABLES"
-    fi
-    if [ -z "$wlan_tbl_id" ]; then
-        wlan_tbl_id=$(ip route show table all 2>/dev/null | awk '/^default via .* dev wlan0 /{for(i=1;i<=NF;i++) if($i=="table"){print $(i+1); exit}}')
-    fi
-    [ -z "$wlan_tbl_id" ] && wlan_tbl_id=1026
+    typeset tid tname rest
+    while read -r tid tname rest; do
+        [ "$tname" = wlan0 ] || continue
+        case $tid in ''|0*|*[!0-9]*|253|254|255) return 1;; esac
+        [ -z "$wlan_tbl_id" ] || return 1
+        wlan_tbl_id=$tid
+    done < "$RT_TABLES" || return 1
+    [ -n "$wlan_tbl_id" ]
 }
 
-rule_present() {
-    ip rule show 2>/dev/null | grep -qE "from ${container_subnet} lookup (${wlan_tbl_name}|${wlan_tbl_id})([[:space:]]|$)"
+# Only trust the current interface, its actual prefix, and an unambiguous gateway.
+discover_wifi() {
+    typeset rows
+    resolve_wlan_table || return 1
+    rows=$(ip -4 -o addr show dev wlan0) || return 1
+    wlan_cidr=$(print -r -- "$rows" | awk '$3=="inet"{ip=$4; n++} END{if(n!=1) exit 1; print ip}') || return 1
+    wlan_ip=${wlan_cidr%/*}
+    wlan_net=$(awk -v ip="$wlan_ip" -v bits="${wlan_cidr#*/}" 'BEGIN {
+        if (bits !~ /^[0-9]+$/ || bits<1 || bits>31 || split(ip,a,"[.]")!=4) exit 1
+        for (i=1;i<=4;i++) {
+            b=bits-8*(i-1); step=2^(b<0 ? 8 : (b>8 ? 0 : 8-b))
+            a[i]=int(a[i]/step)*step
+        }
+        print a[1]"."a[2]"."a[3]"."a[4]"/"bits
+    }') || return 1
+    rows=$(ip -4 route show table "$wlan_tbl_id") || return 1
+    wlan_gw=$(print -r -- "$rows" | awk '$1=="default" && $2=="via" && $4=="dev" && $5=="wlan0" {gw=$3; n++}
+        END {if(n!=1) exit 1; print gw}') || return 1
+}
+
+# Classify all reads before any mutation. Never replace conflicting Android/VPN routes.
+route_plan() {
+    typeset addr rules uplink main fwd
+    [ -n "$wlan_cidr" ] && [ -n "$wlan_gw" ] && [ -n "$wlan_net" ] && [ -n "$wlan_ip" ] || return 1
+    addr=$(ip -4 -o addr show dev wlan0) || return 1
+    rules=$(ip -4 rule show) || return 1
+    uplink=$(ip -4 route show table "$wlan_tbl_id") || return 1
+    main=$(ip -4 route show table main) || return 1
+    # Android mksh may reach EOF after the first byte of this procfs sysctl.
+    fwd=
+    IFS= read -r fwd < /proc/sys/net/ipv4/ip_forward || [ -n "$fwd" ] || return 1
+    case $fwd in 0|1) ;; *) return 1;; esac
+    print -r -- "ADDR
+$addr
+RULE
+$rules
+UPLINK
+$uplink
+MAIN
+$main" | awk -v net="$wlan_net" -v gw="$wlan_gw" -v cidr="$wlan_cidr" \
+        -v ds="$container_subnet" -v id="$wlan_tbl_id" -v fwd="$fwd" '
+        /^(ADDR|RULE|UPLINK|MAIN)$/ {section=$1; next}
+        NF==0 {next}
+        section=="ADDR" {
+            if($3!="inet" || $4!=cidr || ++addresses>1) bad=1
+            next
+        }
+        section=="RULE" {
+            if($1=="6100:") {
+                if(NF!=5 || $2!="from" || $3!=ds || $4!="lookup" || ($5!="wlan0" && $5!=id)) bad=1
+                matches++
+            } else if($2=="from" && $3==ds && ($1+0)<6100 &&
+                !($1=="6095:" && NF==5 && $4=="lookup" && $5=="local_network")) bad=1
+            next
+        }
+        $1==net {
+            if($2!="dev" || $3!="wlan0" || ++link[section]>1) bad=1
+        }
+        $1=="default" {
+            if($2=="via" && $4=="dev" && $5=="wlan0") {
+                if($3!=gw || ++def[section]>1) bad=1
+            } else if(section=="MAIN") foreign=1
+            else bad=1
+        }
+        END {
+            if(bad || matches>1) exit 1
+            if(!addresses) print "address"
+            if(!link["UPLINK"]) print "link"
+            if(!def["UPLINK"]) print "gateway"
+            if(!link["MAIN"]) print "main_link"
+            if(!def["MAIN"] && !foreign) print "main_gateway"
+            if(!matches) print "rule"
+            if(!fwd) print "forward"
+        }'
 }
 
 ensure_routes() {
-    [ -n "$wlan_cidr" ] && [ -n "$wlan_gw" ] && [ -n "$wlan_net" ] && [ -n "$wlan_ip" ] || return 1
-    [ -n "$wlan_tbl_id" ] || resolve_wlan_table
-    typeset changed=0
-
-    if ! ip -4 -o addr show dev wlan0 2>/dev/null | grep -qF " $wlan_cidr "; then
-        ip -4 addr replace "$wlan_cidr" dev wlan0 2>/dev/null
-        changed=1
+    typeset plan action table
+    resolve_wlan_table || return 1
+    plan=$(route_plan) || return 1
+    [ "$1" = --check ] && return 0
+    [ -n "$plan" ] || return 0
+    # An address add may also install a connected route. Re-plan before adding routes.
+    if [ "${plan%%[[:space:]]*}" = address ]; then
+        ip -4 addr add "$wlan_cidr" dev wlan0 || return 1
+        plan=$(route_plan) || return 1
     fi
-    if ! ip route show table "$wlan_tbl_id" 2>/dev/null | grep -q "^default via $wlan_gw dev wlan0"; then
-        ip route replace "$wlan_net" dev wlan0 proto kernel scope link src "$wlan_ip" table "$wlan_tbl_id" 2>/dev/null
-        ip route replace default via "$wlan_gw" dev wlan0 proto static table "$wlan_tbl_id" 2>/dev/null
-        changed=1
-    fi
-    if ! ip route show table main 2>/dev/null | grep -q "^default via $wlan_gw dev wlan0"; then
-        ip route replace "$wlan_net" dev wlan0 proto kernel scope link src "$wlan_ip" table main 2>/dev/null
-        ip route replace default via "$wlan_gw" dev wlan0 proto static table main 2>/dev/null
-        changed=1
-    fi
-    if ! rule_present; then
-        ip rule add pref 6100 from "$container_subnet" lookup "$wlan_tbl_id" 2>/dev/null
-        changed=1
-    fi
-    if ! ip_forward_enabled; then
-        print -r -- 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
-        changed=1
-    fi
-    # Verify actual post-condition
-    rule_present || { log "WARN: container routing rule missing after repair (subnet=$container_subnet table=$wlan_tbl_id/$wlan_tbl_name)"; return 1; }
-    ip -4 -o addr show dev wlan0 2>/dev/null | grep -qF " $wlan_cidr " || { log "WARN: wlan0 missing $wlan_cidr after repair"; return 1; }
-    (( changed == 1 )) && log "Repaired missing network route/rule (cidr=$wlan_cidr gw=$wlan_gw table=$wlan_tbl_id/$wlan_tbl_name)"
+    for action in $plan; do
+        table=$wlan_tbl_id
+        case $action in main_*) table=main;; esac
+        case $action in
+            link|main_link) ip -4 route add "$wlan_net" dev wlan0 scope link src "$wlan_ip" table "$table" ;;
+            gateway|main_gateway) ip -4 route add default via "$wlan_gw" dev wlan0 proto static table "$table" ;;
+            rule) ip -4 rule add pref 6100 from "$container_subnet" lookup "$wlan_tbl_id" ;;
+            forward) print -r -- 1 > /proc/sys/net/ipv4/ip_forward ;;
+            *) return 1 ;;
+        esac || return 1
+    done
+    plan=$(route_plan) && [ -z "$plan" ] || return 1
+    log "Verified repaired routes and forwarding (table=$wlan_tbl_id)"
     return 0
 }
 
@@ -293,31 +381,47 @@ ensure_wifi_low_latency() {
 
 # --- Wi-Fi capture, standalone launch, and state transitions ---
 
-capture_android_wifi() {
-    ssid=$(sed -n 's/.*<string name="SSID">&quot;\(.*\)&quot;<\/string>.*/\1/p' "$WIFI_XML" | head -n 1)
-    typeset psk
-    psk=$(sed -n 's/.*<string name="PreSharedKey">&quot;\(.*\)&quot;<\/string>.*/\1/p' "$WIFI_XML" | head -n 1)
-    if [ -z "$ssid" ] || [ -z "$psk" ]; then
-        log "ERROR: Cannot parse SSID/PSK from $WIFI_XML"
-        unset psk
-        return 1
-    fi
-    wlan_cidr=$(ip -4 -o addr show dev wlan0 2>/dev/null | awk '{print $4; exit}')
-    if [ -z "$wlan_cidr" ]; then
-        log "ERROR: wlan0 has no IPv4 address"
-        unset psk
-        return 1
-    fi
-    wlan_ip=${wlan_cidr%/*}
-    resolve_wlan_table
-    wlan_gw=$(ip route show table "$wlan_tbl_id" 2>/dev/null | awk '/^default via /{print $3; exit}')
-    [ -z "$wlan_gw" ] && wlan_gw=$(ip route show table main 2>/dev/null | awk '/^default via /{print $3; exit}')
-    [ -z "$wlan_gw" ] && wlan_gw="${wlan_ip%.*}.1"
-    wlan_net=$(ip route show table "$wlan_tbl_id" 2>/dev/null | awk '$1 ~ /\/[0-9]+$/ && $0 ~ /dev wlan0/ {print $1; exit}')
-    [ -z "$wlan_net" ] && wlan_net="${wlan_ip%.*}.0/24"
+# Parse a single paired profile. Keep the key out of command arguments, state and logs.
+active_wifi_key() {
+    NUWA_ACTIVE_SSID="$ssid" LC_ALL=C awk '
+        function decode(s) {
+            gsub(/&quot;/,"\"",s); gsub(/&apos;/,"\047",s)
+            gsub(/&lt;/,"<",s); gsub(/&gt;/,">",s); gsub(/&amp;/,"\\&",s)
+            return s
+        }
+        /^[[:space:]]*<Network>/ {inside=1; name=""; key=""; names=keys=0; next}
+        inside && /<string name="(SSID|PreSharedKey)">/ {
+            isname=($0 ~ /name="SSID"/)
+            v=$0; sub(/^.*<string name="(SSID|PreSharedKey)">/,"",v); sub(/<\/string>.*/,"",v)
+            v=decode(v)
+            if (isname) {names++; name=v} else {keys++; key=v}
+        }
+        /^[[:space:]]*<\/Network>/ {
+            if (inside && name=="\"" ENVIRON["NUWA_ACTIVE_SSID"] "\"") {
+                count++; password=key; if(names!=1 || keys!=1) invalid=1
+            }
+            inside=0
+        }
+        END {
+            if(count!=1 || invalid || inside || password ~ /[[:cntrl:]]/) exit 1
+            if(password ~ /^[0-9a-fA-F]+$/ && length(password)==64) {print password; exit}
+            if(password !~ /^".*"$/ || length(password)<10 || length(password)>65) exit 1
+            if(index(substr(password,2,length(password)-2),"\"") && index(password,"#")) exit 1
+            print password
+        }' "$WIFI_XML"
+}
 
-    umask 077
-    cat > "$WPA_CONF" <<EOF
+capture_android_wifi() {
+    typeset link psk hex tmp
+    discover_wifi && ensure_routes --check || return 1
+    link=$("$IW_BIN" dev wlan0 link) || return 1
+    ssid=$(print -r -- "$link" | sed -n 's/^[[:space:]]*SSID: //p')
+    [ -n "$ssid" ] || return 1
+    hex=$(print -rn -- "$ssid" | od -An -v -tx1 | tr -d ' \n') || return 1
+    [ -n "$hex" ] && [ "${#hex}" -le 64 ] || return 1
+    psk=$(active_wifi_key) || { log "No unique supported profile for associated Wi-Fi"; return 1; }
+    tmp=$(mktemp "$WPA_CONF.XXXXXX") || return 1
+    if ! cat > "$tmp" <<EOF
 ctrl_interface=$WPA_SOCK
 update_config=0
 eapol_version=1
@@ -329,38 +433,44 @@ disable_scan_offload=1
 p2p_disabled=1
 driver_param="no_rrm=1"
 network={
-    ssid="$ssid"
-    psk="$psk"
+    ssid=$hex
+    psk=$psk
     key_mgmt=WPA-PSK SAE
     scan_ssid=1
 }
 EOF
+    then
+        rm -f "$tmp"
+        return 1
+    fi
     unset psk
-    chown wifi:wifi "$WPA_CONF"
-    chmod 600 "$WPA_CONF"
-    chcon u:object_r:wpa_data_file:s0 "$WPA_CONF" 2>/dev/null
+    if ! (chown wifi:wifi "$tmp" && chmod 600 "$tmp" &&
+          chcon u:object_r:wpa_data_file:s0 "$tmp" && mv -f "$tmp" "$WPA_CONF"); then
+        rm -f "$tmp"
+        return 1
+    fi
     save_net_state
-    return 0
 }
 
 stop_android_wpa_service() {
-    setprop ctl.stop wpa_supplicant
+    [ "$(getprop init.svc.wpa_supplicant)" = stopped ] && return 0
+    setprop ctl.stop wpa_supplicant || return 1
     typeset i=0
     while (( i < 6 )); do
         [ "$(getprop init.svc.wpa_supplicant)" = stopped ] && return 0
         sleep 1
         i=$((i + 1))
     done
-    return 0
+    return 1
 }
 
 start_standalone_wpa() {
-    stop_owned_wpa
-    stop_android_wpa_service
-    ip link set wlan0 up 2>/dev/null
+    stop_owned_wpa || return 1
+    stop_android_wpa_service || return 1
+    ip link set wlan0 up 2>/dev/null || return 1
     "$WPA_BIN" -B -i wlan0 -D nl80211 -c "$WPA_CONF" 9>&- 7>&- || return 1
     sleep 1
-    find_owned_wpa_pid || log "WARN: Could not record owned wpa_supplicant PID"
+    find_owned_wpa_pid || { log "Cannot verify standalone wpa_supplicant"; return 1; }
     timeout 4 "$WPA_CLI" -p "$WPA_SOCK" -i wlan0 enable_network 0 >/dev/null 2>&1
     timeout 4 "$WPA_CLI" -p "$WPA_SOCK" -i wlan0 select_network 0 >/dev/null 2>&1
     timeout 4 "$WPA_CLI" -p "$WPA_SOCK" -i wlan0 reassociate >/dev/null 2>&1
@@ -374,22 +484,47 @@ start_standalone_wpa() {
         i=$((i + 1))
     done
     ensure_wifi_low_latency
-    ensure_routes
+    ensure_routes || return 1
     sleep 2
     /system/bin/ping -c 2 -W 2 "$wlan_gw" >/dev/null 2>&1
 }
 
+android_services_ready() {
+    typeset svc
+    for svc in zygote $STOP_SVCS; do
+        [ "$(getprop "init.svc.$svc")" = running ] || return 1
+    done
+}
+
+restore_failed() {
+    state=RESTORE_FAILED reason=$1
+    log "Android restore incomplete: $reason"
+    publish
+    exit 1
+}
+
 restore_android() {
-    typeset why=$1
+    typeset why=$1 s i=0
     state=RESTORING reason=$why
     publish
     log "Restoring full Android services (reason=$why)..."
-    stop_owned_wpa
-    typeset s
+    if ! wakelock_held; then
+        print -r -- "$wakelock" > /sys/power/wake_lock && wakelock_held || restore_failed wake_lock
+    fi
+    stop_owned_wpa || restore_failed wpa_ownership
     for s in $STOP_SVCS zygote; do
-        setprop ctl.start "$s"
+        [ "$(getprop "init.svc.$s")" = running ] || setprop ctl.start "$s" || restore_failed "start_$s"
     done
-    print -r -- "$wakelock" > /sys/power/wake_unlock 2>/dev/null
+    until android_services_ready; do
+        (( i++ < 30 )) || restore_failed services_timeout
+        sleep 1
+    done
+    rm -f "$WPA_CONF" || restore_failed wifi_cleanup
+    print -r -- "$wakelock" > /sys/power/wake_unlock || restore_failed wake_unlock
+    if wakelock_held; then
+        sleep 1
+        wakelock_held && restore_failed wake_unlock
+    fi
     state=ANDROID reason=$why fail_count=0
     publish
 }
@@ -434,12 +569,12 @@ enter_headless() {
     publish
     log "Entering headless mode (SSID=$ssid IP=$wlan_cidr GW=$wlan_gw table=$wlan_tbl_id/$wlan_tbl_name)..."
 
-    setprop ctl.stop zygote
+    setprop ctl.stop zygote || { restore_android zygote_stop_failed; return 1; }
     sleep 2
-    stop_android_wpa_service
+    stop_android_wpa_service || { restore_android wpa_stop_failed; return 1; }
     typeset s
     for s in $STOP_SVCS; do
-        setprop ctl.stop "$s"
+        setprop ctl.stop "$s" || { restore_android "stop_failed_$s"; return 1; }
     done
     sleep 2
 
@@ -456,18 +591,11 @@ enter_headless() {
 }
 
 adopt_existing_headless() {
-    load_net_state || {
-        wlan_cidr=$(ip -4 -o addr show dev wlan0 2>/dev/null | awk '{print $4; exit}')
-        wlan_ip=${wlan_cidr%/*}
-        resolve_wlan_table
-        wlan_gw=$(ip route show table "$wlan_tbl_id" 2>/dev/null | awk '/^default via /{print $3; exit}')
-        [ -z "$wlan_gw" ] && wlan_gw=$(ip route show table main 2>/dev/null | awk '/^default via /{print $3; exit}')
-        wlan_net=$(ip route show table "$wlan_tbl_id" 2>/dev/null | awk '$1 ~ /\/[0-9]+$/ && $0 ~ /dev wlan0/ {print $1; exit}')
-        [ -z "$wlan_net" ] && wlan_net="${wlan_ip%.*}.0/24"
+    if ! load_net_state; then
+        discover_wifi || restore_failed adoption_network
         ssid=$(timeout 3 "$WPA_CLI" -p "$WPA_SOCK" -i wlan0 status 2>/dev/null | sed -n 's/^ssid=//p' | head -n 1)
-        save_net_state
-    }
-    find_owned_wpa_pid || true
+        save_net_state || restore_failed adoption_state
+    fi
     # Ensure newly added P1 services (e.g. vendor.sensor-notifier) are also stopped on adoption
     typeset s
     for s in $STOP_SVCS; do
@@ -476,9 +604,13 @@ adopt_existing_headless() {
     if ! wakelock_held; then
         print -r -- "$wakelock" > /sys/power/wake_lock 2>/dev/null
     fi
-    ensure_wifi_low_latency
-    ensure_routes || true
     iface_is_up ds-br0 && ds_ok=1 || ds_ok=0
+    if ! ensure_routes; then
+        state=DEGRADED reason=route_check_failed
+        log "Adoption: cannot verify Droidspaces routes; retaining live Wi-Fi"
+        publish
+        return 1
+    fi
     state=HEADLESS reason=adopted fail_count=0
     log "Adopted existing headless session (SSID=$ssid IP=$wlan_cidr GW=$wlan_gw table=$wlan_tbl_id/$wlan_tbl_name wpa_pid=$wpa_pid)"
     publish
@@ -499,8 +631,12 @@ check_and_recover_layers() {
         log "WARN: Droidspaces bridge ds-br0 is not UP (container stopped?)"
     fi
     if ! ip_forward_enabled; then
-        print -r -- 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
-        log "Repaired /proc/sys/net/ipv4/ip_forward=1"
+        if print -r -- 1 > /proc/sys/net/ipv4/ip_forward && ip_forward_enabled; then
+            log "Repaired /proc/sys/net/ipv4/ip_forward=1"
+        else
+            ds_ok=0
+            log "Cannot restore IPv4 forwarding"
+        fi
     fi
 
     # Layer 3: Owned standalone wpa_supplicant & wlan0 operstate (0 forks when healthy)
@@ -522,6 +658,11 @@ check_and_recover_layers() {
             log "Gateway $wlan_gw recovered after $fail_count failed check(s)"
         fi
         fail_count=0
+        if [ "$reason" = route_check_failed ] && ! ensure_routes; then
+            state=DEGRADED
+            publish
+            return 1
+        fi
         state=HEADLESS
         if [ "$ds_ok" = 1 ]; then
             reason=stable
@@ -542,7 +683,11 @@ check_and_recover_layers() {
         state=RECOVERING reason="local_wifi_reconnect_$fail_count"
         publish
         log "Local recovery: verifying routes and triggering Wi-Fi reconnect..."
-        ensure_routes || true
+        if ! ensure_routes; then
+            state=DEGRADED reason=route_check_failed
+            log "Local recovery: route verification failed"
+            publish
+        fi
         if wpa_owned_alive; then
             timeout 4 "$WPA_CLI" -p "$WPA_SOCK" -i wlan0 reconnect >/dev/null 2>&1
             ensure_wifi_low_latency
@@ -569,9 +714,8 @@ check_and_recover_layers() {
                 handle_command "$action"
             fi
             waited=$((waited + 5))
-            resolve_wlan_table
-            gw_now=$(ip route show table "$wlan_tbl_id" 2>/dev/null | awk '/^default via /{print $3; exit}')
-            [ -z "$gw_now" ] && gw_now=$wlan_gw
+            discover_wifi || continue
+            gw_now=$wlan_gw
             if [ -n "$gw_now" ] && /system/bin/ping -c 1 -W 2 "$gw_now" >/dev/null 2>&1; then
                 recovered=1
                 break
@@ -659,6 +803,7 @@ fail_count=0
 fallback_count=0
 fallback_window_start=$now
 state=ANDROID
+[ "$mode_arg" = restore ] && state=RESTORING
 reason=starting
 last_pub_sig=
 
@@ -668,6 +813,11 @@ log "Supervisor v2 started pid=$$ mode=$mode_arg enabled=$enabled"
 publish
 # Acknowledge ctl.sh BEFORE boot grace or Wi-Fi handoff so SSH/CLI returns cleanly.
 ack ok
+
+if [ "$mode_arg" = restore ]; then
+    restore_android emergency_restore
+    exit 0
+fi
 
 if [ "$mode_arg" = boot ]; then
     if [ "$enabled" != 1 ]; then
@@ -691,11 +841,13 @@ if [ "$mode_arg" = boot ]; then
     fi
 fi
 
-if [ "$(getprop init.svc.zygote)" = stopped ] && pgrep -f 'nuwa_headless[.]conf' >/dev/null 2>&1; then
-    adopt_existing_headless
-else
-    enter_headless || exit 1
-fi
+case $(getprop init.svc.zygote) in
+    stopped)
+        find_owned_wpa_pid || restore_failed adoption_ownership
+        adopt_existing_headless ;;
+    running) enter_headless || exit 1 ;;
+    *) log "Cannot verify zygote state; refusing transition"; exit 1 ;;
+esac
 
 # Event-driven watchdog loop (0 sleep child, 1 fork/tick when healthy)
 while true; do
