@@ -1,0 +1,2 @@
+#!/bin/sh
+exec android-bridge "su -c '/data/adb/modules/nuwa-headless/ctl.sh $1'" </dev/null
