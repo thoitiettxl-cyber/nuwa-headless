@@ -51,7 +51,8 @@ ANDROID ──► PREFLIGHT ──► ENTERING ──(fail)──► RESTORING �
 - **Dynamic routing & layered healthchecks:** Resolves the active Wi-Fi routing table from `/data/misc/net/rt_tables` (matching both `wlan0` and numeric ID), checks `wake_lock`, `ds-br0` bridge, `ip_forward`, owned `wpa_supplicant`, and gateway reachability separately, and repairs local layers before ever touching Android.
 - **Boot grace period & circuit breaker:** Boots full Android first (`BOOT_DELAY_SEC=90`, interruptible via FIFO), verifies Droidspaces + Wi-Fi + `wake_lock` in `PREFLIGHT`, and caps automatic Android fallbacks to `MAX_FALLBACKS_PER_HOUR=3` using monotonic `/proc/uptime`.
 - **Preserved hardware & GPU boundaries:** Never stops `netd` (`onrestart restart zygote`), `vendor.qti.hardware.display.composer-service` (`onrestart restart surfaceflinger`), `android.hardware.sensors-service.xiaomi-multihal`, Qualcomm thermal (`mi_thermald`), `adbd`, `droidspaces`, hardware bypass charging, or KGSL/Adreno 740 (`/dev/kgsl-3d0`, `/dev/dri/renderD128`, Turnip/Vulkan, `Xvfb`).
-- **Zero-fork healthy loop:** Uses `mksh` builtins for `read -t` wait, monotonic `/proc/uptime`, `/sys/power/wake_lock`, `/sys/class/net/*/operstate`, `/proc/sys/net/ipv4/ip_forward`, and owned-PID liveness — leaving only a single `ping` fork per 30s tick.
+- **Hardware display panel power-off (`PANEL_POWER_OFF=1`):** When `surfaceflinger` stops, `vendor.qti.hardware.display.composer-service` performs a final `presentDisplay` during client teardown that wakes the AMOLED panel back to `dpms=On`. After headless entry or adoption (and on watchdog drift), `daemon.sh` runs the static HWC2 helper `panel-power off` (`IComposerClient::setPowerMode(0, OFF)` without registering callbacks) to send `DSI_CMD_SET_OFF`, switch `card0-DSI-1/dpms` to `Off`, and disable `display_panel_{vci,vddio,vddd}`. Panel control is non-fatal to Wi-Fi/headless stability, incurs 0 forks in the watchdog when `dpms=Off`, and resets `bl_power=0` before Android restore.
+- **Zero-fork healthy loop:** Uses `mksh` builtins for `read -t` wait, monotonic `/proc/uptime`, `/sys/power/wake_lock`, `/sys/class/drm/card0-DSI-1/dpms`, `/sys/class/net/*/operstate`, `/proc/sys/net/ipv4/ip_forward`, and owned-PID liveness — leaving only a single `ping` fork per 30s tick.
 
 ---
 
@@ -61,10 +62,12 @@ ANDROID ──► PREFLIGHT ──► ENTERING ──(fail)──► RESTORING �
 .
 ├── module/
 │   ├── module.prop      # KernelSU Next / Magisk module metadata (v2.0.0)
-│   ├── config.conf      # Validated configuration (timers, thresholds, subnet, wakelock)
+│   ├── config.conf      # Validated configuration (timers, thresholds, subnet, wakelock, panel-off)
 │   ├── service.sh       # Late-start boot hook (waits for sys.boot_completed=1)
-│   ├── daemon.sh        # Single-owner FIFO supervisor, standalone Wi-Fi & watchdog
-│   └── ctl.sh           # Controller (status | on | off | enable | disable | refresh | handoff-upgrade)
+│   ├── daemon.sh        # Single-owner FIFO supervisor, standalone Wi-Fi, panel power-off & watchdog
+│   └── ctl.sh           # Controller (status | on | off | enable | disable | refresh | handoff-upgrade | panel-off | panel-on)
+├── src/
+│   └── panel-power.c    # Static ARM64 HWC2 `/dev/hwbinder` helper (`off | on | dump`)
 ├── cli/
 │   └── nuwa-headless    # Thin Linux wrapper calling ctl.sh via android-bridge
 ├── systemd/
@@ -110,6 +113,8 @@ nuwa-headless enable           # Enable automatic headless mode on boot
 nuwa-headless disable          # Disable boot auto-headless and restore Android if headless
 nuwa-headless refresh          # Force immediate healthcheck & status refresh via FIFO
 nuwa-headless handoff-upgrade  # Zero-downtime supervisor restart preserving live headless Wi-Fi
+nuwa-headless panel-off        # Power off primary display via HWC2 (headless only)
+nuwa-headless panel-on         # Power on primary display via HWC2 and reset bl_power=0 (headless only)
 ```
 
 ### One-Command Rollback
@@ -133,6 +138,7 @@ nuwa-headless handoff-upgrade  # Zero-downtime supervisor restart preserving liv
 | `REQUIRE_DROIDSPACES` | `1` | `1` to verify `ds-br0` is `up` in `PREFLIGHT` before stopping Android |
 | `CONTAINER_SUBNET` | `172.28.0.0/16` | Droidspaces NAT subnet verified in `ip rule` |
 | `WAKELOCK_NAME` | `nuwa_headless` | Kernel wakelock written to `/sys/power/wake_lock` |
+| `PANEL_POWER_OFF` | `1` | `1` to power off the physical panel (`dpms=Off`, panel rails disabled) via HWC2 while headless, `0` to leave display power untouched |
 
 ---
 

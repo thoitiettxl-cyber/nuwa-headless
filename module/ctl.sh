@@ -8,8 +8,9 @@ LOG=$MOD/headless.log
 CLOCK=/proc/uptime
 WPA_SOCK=/data/vendor/wifi/wpa/sockets
 WPA_CLI=/vendor/bin/wpa_cli
-RT_TABLES=/data/misc/net/rt_tables
-STOP_SVCS="surfaceflinger audioserver cameraserver media mediaextractor mediametrics media.swcodec wifidisplayhalservice vendor.sensor-notifier"
+PANEL_BIN=$MOD/panel-power
+PANEL_DPMS=/sys/class/drm/card0-DSI-1/dpms
+PANEL_BL_POWER=/sys/class/backlight/panel0-backlight/bl_power
 
 load_conf() {
     enabled=1
@@ -18,6 +19,7 @@ load_conf() {
     require_ds=1
     container_subnet=172.28.0.0/16
     wakelock=nuwa_headless
+    panel_off=1
     [ -f "$CONF" ] || return 0
     typeset key val
     while IFS='=' read -r key val; do
@@ -29,6 +31,7 @@ load_conf() {
             REQUIRE_DROIDSPACES) require_ds=$val ;;
             CONTAINER_SUBNET) container_subnet=$val ;;
             WAKELOCK_NAME) wakelock=$val ;;
+            PANEL_POWER_OFF) case $val in 0|1) panel_off=$val ;; esac ;;
         esac
     done < "$CONF"
 }
@@ -64,23 +67,18 @@ send_request() {
     return 0
 }
 
-emergency_restore() {
-    load_conf
-    print -r -- "[$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 0)] Emergency restore (daemon not running)" >> "$LOG"
-    typeset wp
-    wp=$(pgrep -f 'nuwa_headless[.]conf' 2>/dev/null | head -n 1)
-    [ -n "$wp" ] && kill "$wp" 2>/dev/null
-    rm -f "$WPA_SOCK/wlan0" "$RUN/wpa.owner" 2>/dev/null
-    sleep 1
-    typeset s
-    for s in $STOP_SVCS zygote; do
-        setprop ctl.start "$s"
-    done
-    print -r -- "$wakelock" > /sys/power/wake_unlock 2>/dev/null
-    mkdir -p "$RUN"
-    print -r -- "PID=0
-STATE=ANDROID
-REASON=emergency_restore" > "$RUN/status"
+# Even with a dead supervisor, run the same restore under the daemon's owner lock.
+request_restore() {
+    if daemon_running; then
+        send_request "$1" || return 1
+    elif [ "$(getprop init.svc.zygote)" != running ] || [ -f "$RUN/wpa.owner" ] ||
+         grep -qx STATE=RESTORE_FAILED "$RUN/status" 2>/dev/null; then
+        send_request start restore || return 1
+    else
+        print 'Already in full Android mode.'
+        return 0
+    fi
+    print 'Android recovery requested; check status for completion.'
 }
 
 show_status() {
@@ -123,8 +121,22 @@ show_status() {
     else
         print -r -- "daemon=stopped last_state=${st_state:-ANDROID} reason=${st_reason:-none}"
     fi
-    print -r -- "config: ENABLED=$enabled BOOT_DELAY_SEC=$boot_delay POLL_SEC=$poll REQUIRE_DROIDSPACES=$require_ds SUBNET=$container_subnet"
+    print -r -- "config: ENABLED=$enabled BOOT_DELAY_SEC=$boot_delay POLL_SEC=$poll REQUIRE_DROIDSPACES=$require_ds SUBNET=$container_subnet PANEL_POWER_OFF=$panel_off"
     print -r -- "services: zygote=$(getprop init.svc.zygote) surfaceflinger=$(getprop init.svc.surfaceflinger) sensor_notifier=$(getprop init.svc.vendor.sensor-notifier) netd=$(getprop init.svc.netd) adbd=$(getprop init.svc.adbd) mi_thermald=$(getprop init.svc.mi_thermald)"
+
+    typeset dpms= blp= rdir rname= vci= vddio= vddd=
+    IFS= read -r dpms < "$PANEL_DPMS" 2>/dev/null || true
+    IFS= read -r blp < "$PANEL_BL_POWER" 2>/dev/null || true
+    for rdir in /sys/class/regulator/regulator.*; do
+        rname=
+        IFS= read -r rname < "$rdir/name" 2>/dev/null || [ -n "$rname" ] || continue
+        case $rname in
+            display_panel_vci) IFS= read -r vci < "$rdir/state" 2>/dev/null || true ;;
+            display_panel_vddio) IFS= read -r vddio < "$rdir/state" 2>/dev/null || true ;;
+            display_panel_vddd) IFS= read -r vddd < "$rdir/state" 2>/dev/null || true ;;
+        esac
+    done
+    print -r -- "panel: dpms=${dpms:-?} bl_power=${blp:-?} vci=${vci:-?} vddio=${vddio:-?} vddd=${vddd:-?}"
 
     typeset wpa_live=stopped
     if [ -n "$st_wpid" ] && [ -r "/proc/$st_wpid/comm" ]; then
@@ -139,8 +151,11 @@ show_status() {
     print -r -- "wpa_owned=$wpa_live wake_lock=[$wl] ds-br0=${br_op:-missing} ip_forward=${fwd:-?}"
 
     typeset rule_ok=no
-    typeset tbl_id=${st_tid:-1026} tbl_name=${st_tname:-wlan0}
-    if ip rule show 2>/dev/null | grep -qE "from ${container_subnet} lookup (${tbl_name}|${tbl_id})([[:space:]]|$)"; then
+    typeset rules
+    if rules=$(ip -4 rule show) && print -r -- "$rules" |
+        awk -v ds="$container_subnet" -v id="$st_tid" '$1=="6100:" {
+            count++; if(NF==5 && $2=="from" && $3==ds && $4=="lookup" && ($5=="wlan0" || $5==id)) ok++
+        } END {exit !(count==1 && ok==1)}'; then
         rule_ok=yes
     fi
     print -r -- "wlan0=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4; exit}') route_rule_ok=$rule_ok"
@@ -163,14 +178,10 @@ case $cmd in
         show_status
         exit 0
         ;;
-    _emergency_restore)
-        emergency_restore
-        exit 0
-        ;;
-    boot-start|on|off|enable|disable|refresh|handoff-upgrade)
+    boot-start|on|off|enable|disable|refresh|handoff-upgrade|panel-off|panel-on)
         ;;
     *)
-        print -u2 'Usage: nuwa-headless {status|on|off|enable|disable|refresh|handoff-upgrade}'
+        print -u2 'Usage: nuwa-headless {status|on|off|enable|disable|refresh|handoff-upgrade|panel-off|panel-on}'
         exit 2
         ;;
 esac
@@ -200,15 +211,7 @@ case $cmd in
         print 'Switching to Android Headless mode (Wi-Fi handoff ~5-10s)...'
         ;;
     off)
-        if daemon_running; then
-            send_request off || exit 1
-            print 'Restoring full Android services (Wi-Fi will reconnect in ~15-25s)...'
-        elif [ "$(getprop init.svc.zygote)" = stopped ] || pgrep -f 'nuwa_headless[.]conf' >/dev/null 2>&1; then
-            nohup /system/bin/sh "$MOD/ctl.sh" _emergency_restore </dev/null >/dev/null 2>&1 8>&- 6>&- &
-            print 'Supervisor not running; triggered emergency Android restore (~15-25s)...'
-        else
-            print 'Already in full Android mode.'
-        fi
+        request_restore off || exit 1
         ;;
     enable)
         set_enabled 1 || exit 1
@@ -216,15 +219,7 @@ case $cmd in
         ;;
     disable)
         set_enabled 0 || exit 1
-        if daemon_running; then
-            send_request disable || exit 1
-            print 'Boot auto-headless ENABLED=0; restoring full Android (~15-25s)...'
-        elif [ "$(getprop init.svc.zygote)" = stopped ] || pgrep -f 'nuwa_headless[.]conf' >/dev/null 2>&1; then
-            nohup /system/bin/sh "$MOD/ctl.sh" _emergency_restore </dev/null >/dev/null 2>&1 8>&- 6>&- &
-            print 'Boot auto-headless ENABLED=0; triggered emergency Android restore (~15-25s)...'
-        else
-            print 'Boot auto-headless ENABLED=0 (already in Android mode)'
-        fi
+        request_restore disable || exit 1
         ;;
     refresh)
         if daemon_running; then
@@ -238,5 +233,33 @@ case $cmd in
         fi
         send_request start now || exit 1
         print 'Supervisor upgraded with live headless handoff.'
+        ;;
+    panel-off|panel-on)
+        if [ "$(getprop init.svc.surfaceflinger)" != stopped ] || [ "$(getprop init.svc.zygote)" != stopped ]; then
+            print -u2 "Refusing $cmd while Android display stack is running."
+            exit 1
+        fi
+        [ -x "$PANEL_BIN" ] || { print -u2 "Missing panel helper: $PANEL_BIN"; exit 1; }
+        if [ "$cmd" = panel-off ]; then
+            timeout 6 "$PANEL_BIN" off 8>&- 6>&- || exit 1
+            dpms=
+            IFS= read -r dpms < "$PANEL_DPMS" 2>/dev/null || true
+            [ "$dpms" = Off ] || { print -u2 "Panel power-off unverified (dpms=${dpms:-?})"; exit 1; }
+            print 'Display panel powered off (dpms=Off).'
+        else
+            blp=
+            IFS= read -r blp < "$PANEL_BL_POWER" 2>/dev/null || true
+            if [ -n "$blp" ] && [ "$blp" != 0 ]; then
+                print -r -- 0 > "$PANEL_BL_POWER" 2>/dev/null || true
+            fi
+            timeout 6 "$PANEL_BIN" on 8>&- 6>&- || exit 1
+            dpms=
+            IFS= read -r dpms < "$PANEL_DPMS" 2>/dev/null || true
+            print -r -- "Display panel powered on (dpms=${dpms:-?})."
+            load_conf
+            if daemon_running && [ "$panel_off" = 1 ]; then
+                print -u2 'Note: PANEL_POWER_OFF=1; supervisor watchdog will power panel off again unless disabled in config.conf.'
+            fi
+        fi
         ;;
 esac
