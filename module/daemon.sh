@@ -12,6 +12,9 @@ WPA_CONF=/data/vendor/wifi/wpa/nuwa_headless.conf
 WIFI_XML=/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml
 RT_TABLES=/data/misc/net/rt_tables
 IW_BIN=/system/bin/iw
+PANEL_BIN=$MOD/panel-power
+PANEL_DPMS=/sys/class/drm/card0-DSI-1/dpms
+PANEL_BL_POWER=/sys/class/backlight/panel0-backlight/bl_power
 # Never stop vendor.qti.hardware.display.composer-service (onrestart restarts surfaceflinger),
 # netd (onrestart restarts zygote), sensors-hal-multihal, thermal, or KGSL/GPU services.
 STOP_SVCS="surfaceflinger audioserver cameraserver media mediaextractor mediametrics media.swcodec wifidisplayhalservice vendor.sensor-notifier"
@@ -53,6 +56,7 @@ load_conf() {
     require_ds=1
     container_subnet=172.28.0.0/16
     wakelock=nuwa_headless
+    panel_off=1
     [ -f "$CONF" ] || return 0
     typeset key val
     while IFS='=' read -r key val; do
@@ -76,6 +80,8 @@ load_conf() {
                 case $val in [0-9]*.[0-9]*.[0-9]*.[0-9]*/[0-9]*) container_subnet=$val ;; esac ;;
             WAKELOCK_NAME)
                 case $val in ''|*[!A-Za-z0-9_.-]*) ;; *) wakelock=$val ;; esac ;;
+            PANEL_POWER_OFF)
+                case $val in 0|1) panel_off=$val ;; esac ;;
         esac
     done < "$CONF"
     (( gw_fail_fallback <= gw_fail_reconnect )) && gw_fail_fallback=$((gw_fail_reconnect + 1))
@@ -159,6 +165,56 @@ ip_forward_enabled() {
     typeset fwd=
     IFS= read -r fwd < /proc/sys/net/ipv4/ip_forward 2>/dev/null
     [ "$fwd" = 1 ]
+}
+
+panel_dpms_is_off() {
+    typeset dpms=
+    IFS= read -r dpms < "$PANEL_DPMS" 2>/dev/null || [ -n "$dpms" ] || return 1
+    [ "$dpms" = Off ]
+}
+
+reset_panel_bl_power() {
+    typeset blp=
+    IFS= read -r blp < "$PANEL_BL_POWER" 2>/dev/null || [ -n "$blp" ] || return 0
+    [ "$blp" = 0 ] && return 0
+    print -r -- 0 > "$PANEL_BL_POWER" 2>/dev/null || true
+}
+
+# Best-effort hardware panel power-off via HWC2 IComposerClient::setPowerMode(0, OFF).
+# Non-fatal: never abort headless mode or disturb Wi-Fi if panel control fails.
+ensure_panel_off() {
+    typeset tries=${1:-1} i=0 rc=1 dpms=
+    [ "$panel_off" = 1 ] || return 0
+    if panel_dpms_is_off; then
+        panel_fail_count=0
+        return 0
+    fi
+    if [ ! -x "$PANEL_BIN" ]; then
+        if (( panel_fail_count == 0 )); then
+            log "WARN: Panel power helper missing or not executable ($PANEL_BIN)"
+        fi
+        panel_fail_count=$((panel_fail_count + 1))
+        return 1
+    fi
+    if [ "$(getprop init.svc.surfaceflinger)" != stopped ] || [ "$(getprop init.svc.zygote)" != stopped ]; then
+        log "WARN: Deferring panel power-off while surfaceflinger/zygote is not stopped"
+        return 1
+    fi
+    while (( i < tries )); do
+        timeout 6 "$PANEL_BIN" off >/dev/null 2>&1 9>&- 7>&-
+        rc=$?
+        if [ "$rc" = 0 ] && panel_dpms_is_off; then
+            panel_fail_count=0
+            log "Display panel powered off (dpms=Off)"
+            return 0
+        fi
+        i=$((i + 1))
+        (( i < tries )) && sleep 1
+    done
+    IFS= read -r dpms < "$PANEL_DPMS" 2>/dev/null || true
+    panel_fail_count=$((panel_fail_count + 1))
+    log "WARN: Panel power-off failed (rc=$rc dpms=${dpms:-?} fail=$panel_fail_count)"
+    return 1
 }
 
 proc_start_time() {
@@ -512,6 +568,7 @@ restore_android() {
         print -r -- "$wakelock" > /sys/power/wake_lock && wakelock_held || restore_failed wake_lock
     fi
     stop_owned_wpa || restore_failed wpa_ownership
+    reset_panel_bl_power
     for s in $STOP_SVCS zygote; do
         [ "$(getprop "init.svc.$s")" = running ] || setprop ctl.start "$s" || restore_failed "start_$s"
     done
@@ -579,6 +636,8 @@ enter_headless() {
     sleep 2
 
     if start_standalone_wpa; then
+        panel_fail_count=0
+        ensure_panel_off 3 || true
         state=HEADLESS reason=stable fail_count=0
         log "HEADLESS ACTIVE: Wi-Fi connected ($wlan_cidr -> $wlan_gw, wpa_pid=$wpa_pid)"
         publish
@@ -604,6 +663,8 @@ adopt_existing_headless() {
     if ! wakelock_held; then
         print -r -- "$wakelock" > /sys/power/wake_lock 2>/dev/null
     fi
+    panel_fail_count=0
+    ensure_panel_off 3 || true
     iface_is_up ds-br0 && ds_ok=1 || ds_ok=0
     if ! ensure_routes; then
         state=DEGRADED reason=route_check_failed
@@ -621,6 +682,15 @@ check_and_recover_layers() {
     if ! wakelock_held; then
         print -r -- "$wakelock" > /sys/power/wake_lock 2>/dev/null
         log "Re-acquired wake_lock $wakelock"
+    fi
+
+    # Layer 1b: Physical display panel power-off (0 forks when dpms=Off)
+    if [ "$panel_off" = 1 ]; then
+        if panel_dpms_is_off; then
+            panel_fail_count=0
+        elif (( panel_fail_count < 3 )); then
+            ensure_panel_off 1 || true
+        fi
     fi
 
     # Layer 2: Droidspaces bridge & IP forwarding (0 forks when healthy)
@@ -782,6 +852,7 @@ handle_command() {
             ;;
         refresh)
             last_pub_sig=
+            panel_fail_count=0
             ack ok
             ;;
         *)
@@ -800,6 +871,7 @@ ssid= wlan_cidr= wlan_ip= wlan_gw= wlan_net= wlan_tbl_id= wlan_tbl_name=wlan0
 wpa_pid= wpa_start=
 ds_ok=1
 fail_count=0
+panel_fail_count=0
 fallback_count=0
 fallback_window_start=$now
 state=ANDROID

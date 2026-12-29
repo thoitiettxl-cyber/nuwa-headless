@@ -8,6 +8,9 @@ LOG=$MOD/headless.log
 CLOCK=/proc/uptime
 WPA_SOCK=/data/vendor/wifi/wpa/sockets
 WPA_CLI=/vendor/bin/wpa_cli
+PANEL_BIN=$MOD/panel-power
+PANEL_DPMS=/sys/class/drm/card0-DSI-1/dpms
+PANEL_BL_POWER=/sys/class/backlight/panel0-backlight/bl_power
 
 load_conf() {
     enabled=1
@@ -16,6 +19,7 @@ load_conf() {
     require_ds=1
     container_subnet=172.28.0.0/16
     wakelock=nuwa_headless
+    panel_off=1
     [ -f "$CONF" ] || return 0
     typeset key val
     while IFS='=' read -r key val; do
@@ -27,6 +31,7 @@ load_conf() {
             REQUIRE_DROIDSPACES) require_ds=$val ;;
             CONTAINER_SUBNET) container_subnet=$val ;;
             WAKELOCK_NAME) wakelock=$val ;;
+            PANEL_POWER_OFF) case $val in 0|1) panel_off=$val ;; esac ;;
         esac
     done < "$CONF"
 }
@@ -116,8 +121,22 @@ show_status() {
     else
         print -r -- "daemon=stopped last_state=${st_state:-ANDROID} reason=${st_reason:-none}"
     fi
-    print -r -- "config: ENABLED=$enabled BOOT_DELAY_SEC=$boot_delay POLL_SEC=$poll REQUIRE_DROIDSPACES=$require_ds SUBNET=$container_subnet"
+    print -r -- "config: ENABLED=$enabled BOOT_DELAY_SEC=$boot_delay POLL_SEC=$poll REQUIRE_DROIDSPACES=$require_ds SUBNET=$container_subnet PANEL_POWER_OFF=$panel_off"
     print -r -- "services: zygote=$(getprop init.svc.zygote) surfaceflinger=$(getprop init.svc.surfaceflinger) sensor_notifier=$(getprop init.svc.vendor.sensor-notifier) netd=$(getprop init.svc.netd) adbd=$(getprop init.svc.adbd) mi_thermald=$(getprop init.svc.mi_thermald)"
+
+    typeset dpms= blp= rdir rname= vci= vddio= vddd=
+    IFS= read -r dpms < "$PANEL_DPMS" 2>/dev/null || true
+    IFS= read -r blp < "$PANEL_BL_POWER" 2>/dev/null || true
+    for rdir in /sys/class/regulator/regulator.*; do
+        rname=
+        IFS= read -r rname < "$rdir/name" 2>/dev/null || [ -n "$rname" ] || continue
+        case $rname in
+            display_panel_vci) IFS= read -r vci < "$rdir/state" 2>/dev/null || true ;;
+            display_panel_vddio) IFS= read -r vddio < "$rdir/state" 2>/dev/null || true ;;
+            display_panel_vddd) IFS= read -r vddd < "$rdir/state" 2>/dev/null || true ;;
+        esac
+    done
+    print -r -- "panel: dpms=${dpms:-?} bl_power=${blp:-?} vci=${vci:-?} vddio=${vddio:-?} vddd=${vddd:-?}"
 
     typeset wpa_live=stopped
     if [ -n "$st_wpid" ] && [ -r "/proc/$st_wpid/comm" ]; then
@@ -159,10 +178,10 @@ case $cmd in
         show_status
         exit 0
         ;;
-    boot-start|on|off|enable|disable|refresh|handoff-upgrade)
+    boot-start|on|off|enable|disable|refresh|handoff-upgrade|panel-off|panel-on)
         ;;
     *)
-        print -u2 'Usage: nuwa-headless {status|on|off|enable|disable|refresh|handoff-upgrade}'
+        print -u2 'Usage: nuwa-headless {status|on|off|enable|disable|refresh|handoff-upgrade|panel-off|panel-on}'
         exit 2
         ;;
 esac
@@ -214,5 +233,33 @@ case $cmd in
         fi
         send_request start now || exit 1
         print 'Supervisor upgraded with live headless handoff.'
+        ;;
+    panel-off|panel-on)
+        if [ "$(getprop init.svc.surfaceflinger)" != stopped ] || [ "$(getprop init.svc.zygote)" != stopped ]; then
+            print -u2 "Refusing $cmd while Android display stack is running."
+            exit 1
+        fi
+        [ -x "$PANEL_BIN" ] || { print -u2 "Missing panel helper: $PANEL_BIN"; exit 1; }
+        if [ "$cmd" = panel-off ]; then
+            timeout 6 "$PANEL_BIN" off 8>&- 6>&- || exit 1
+            dpms=
+            IFS= read -r dpms < "$PANEL_DPMS" 2>/dev/null || true
+            [ "$dpms" = Off ] || { print -u2 "Panel power-off unverified (dpms=${dpms:-?})"; exit 1; }
+            print 'Display panel powered off (dpms=Off).'
+        else
+            blp=
+            IFS= read -r blp < "$PANEL_BL_POWER" 2>/dev/null || true
+            if [ -n "$blp" ] && [ "$blp" != 0 ]; then
+                print -r -- 0 > "$PANEL_BL_POWER" 2>/dev/null || true
+            fi
+            timeout 6 "$PANEL_BIN" on 8>&- 6>&- || exit 1
+            dpms=
+            IFS= read -r dpms < "$PANEL_DPMS" 2>/dev/null || true
+            print -r -- "Display panel powered on (dpms=${dpms:-?})."
+            load_conf
+            if daemon_running && [ "$panel_off" = 1 ]; then
+                print -u2 'Note: PANEL_POWER_OFF=1; supervisor watchdog will power panel off again unless disabled in config.conf.'
+            fi
+        fi
         ;;
 esac
